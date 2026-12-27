@@ -1,0 +1,47 @@
+# Out-of-source CMake builds and IDE files
+/build*/
+/cmake-build-*/
+/out/
+/dist/
+/.vs/
+/.vscode/
+/.idea/
+/.cache/
+/CMakeUserPresets.json
+/compile_commands.json
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.o
+*.exe
+*.log
+
+# Local editing, capture and training artifacts
+*.blend[0-9]*
+*.blend@
+*.bak
+*.tmp
+*.ppm
+Thumbs.db
+.DS_Store
+__pycache__/
+/datasets/
+/checkpoints/
+/captures/
+/results/
+/tools/
+/tests/
+*.zip
+*.7z
+*.mp4
+*.mov
+*.doc
+*.docx
+
+# Private local configuration
+.env
+.env.*
+*.key
+*.pem

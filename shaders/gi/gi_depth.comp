@@ -1,0 +1,28 @@
+#version 430 core
+// Nearest camera-space depth. The image is padded to a multiple of 32 so
+// the 2x2 reductions include odd edges. Fill empty pixels with far depth.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2DArray normals;
+layout(binding=2) uniform sampler2DArray params;
+layout(binding=8) uniform sampler2D depthPyramid;
+layout(r32f,binding=0) writeonly uniform image2D target;
+uniform int level;
+uniform ivec2 resolution;
+
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,imageSize(target)))) return;
+    float z=65504.;
+    if(level==0) {
+        if(all(lessThan(p,resolution))) {
+            for(int i=0;i<2;++i) {
+                float alpha=texelFetch(normals,ivec3(p,i),0).w;
+                if(alpha>=1./255.) z=min(z,texelFetch(params,ivec3(p,i),0).x/alpha);
+            }
+        }
+    } else {
+        for(int y=0;y<2;++y) for(int x=0;x<2;++x)
+            z=min(z,texelFetch(depthPyramid,p*2+ivec2(x,y),level-1).r);
+    }
+    imageStore(target,p,vec4(z));
+}

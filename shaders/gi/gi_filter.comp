@@ -1,0 +1,49 @@
+#version 430 core
+// Keep mesh and Gaussian samples in separate layers when reprojecting history.
+#include "gi_common.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=5) uniform sampler2DArray currentSamples;
+layout(binding=6) uniform sampler2DArray history;
+layout(rgba16f,binding=0) writeonly uniform image2DArray filtered;
+
+void main() {
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=(resolution+sampleStride-1)/sampleStride;
+    ivec2 oldSize=(resolution+previousStride-1)/previousStride;
+    if(any(greaterThanEqual(q,size))) return;
+    int layer=int(gl_GlobalInvocationID.z),start=layer*4;
+    vec4 center=texelFetch(currentSamples,ivec3(q,start),0);
+    imageStore(filtered,ivec3(q,start),center);
+    if(center.w<=0.) return;
+    vec4 refl=texelFetch(currentSamples,ivec3(q,start+1),0);
+    vec4 sky=texelFetch(currentSamples,ivec3(q,start+2),0);
+    vec3 panel=texelFetch(currentSamples,ivec3(q,start+3),0).rgb;
+    float count=1.;
+    if(canReuse) {
+        vec3 pos=eye+center.w*cameraRay(lightingPixel(q));
+        vec4 clip=previousVP*vec4(pos,1.);
+        ivec2 last=ivec2(floor((.5+.5*clip.xy/clip.w)*vec2(resolution)/float(previousStride)));
+        if(clip.w>0. && all(greaterThanEqual(last,ivec2(0))) && all(lessThan(last,oldSize))) {
+            vec4 cached=texelFetch(history,ivec3(last,start),0);
+            float dz=abs(cached.w-clip.w)/max(.04,.007*clip.w);
+            float nd=dot(center.xyz,cached.xyz);
+            if(cached.w>0. && dz<1. && nd>.80) {
+                vec4 oldRefl=texelFetch(history,ivec3(last,start+1),0);
+                vec4 oldSky=texelFetch(history,ivec3(last,start+2),0);
+                vec4 oldArea=texelFetch(history,ivec3(last,start+3),0);
+                float moving=length(vec2(last*previousStride-q*sampleStride))/float(sampleStride);
+                float agreement=exp(-dz*dz-5.*max(0.,1.-nd)-.055*moving);
+                count=1.+min(changingSky ? 4. : 23.,oldArea.w)*agreement;
+                float weight=1.-1./count;
+                float specWeight=weight*exp(-12.*abs(oldRefl.w-refl.w));
+                refl.rgb=mix(refl.rgb,oldRefl.rgb,specWeight);
+                sky.rgb=mix(sky.rgb,oldSky.rgb,specWeight);
+                sky.a=mix(sky.a,oldSky.a,weight);
+                panel=mix(panel,oldArea.rgb,weight);
+            }
+        }
+    }
+    imageStore(filtered,ivec3(q,start+1),refl);
+    imageStore(filtered,ivec3(q,start+2),sky);
+    imageStore(filtered,ivec3(q,start+3),vec4(panel,count));
+}

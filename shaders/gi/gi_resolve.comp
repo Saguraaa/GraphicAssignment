@@ -1,0 +1,133 @@
+#version 430 core
+// Reconstruct lighting on each visible layer before compositing by Gaussian coverage.
+#include "gi_common.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=5) uniform sampler2DArray probes;
+layout(binding=6) uniform sampler2DArray filtered;
+layout(binding=7) uniform sampler2DArray studioTransmission;
+layout(rgba16f,binding=0) writeonly uniform image2D composite;
+uniform vec3 toSun,sunEnergy;
+uniform mat4 studioSun;
+uniform int studioLayer;
+uniform bool floorShadow;
+uniform float lampPower;
+
+struct LightingSample { vec3 diffuse,sky,gloss,skyGloss,panel; float sun; };
+LightingSample gather(ivec2 p,int layer,Surface s,vec3 R) {
+    vec3 bounce=vec3(0),sky=vec3(0),directional=vec3(0);
+    float total=0.;
+    int start=layer*7;
+    vec2 tile=(vec2(p)+.5)/float(spacing)-.5;
+    ivec2 center=ivec2(round(tile));
+    float stepSize=2.*s.z*length(viewRays[1])*float(spacing)/float(resolution.y);
+    for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+        ivec2 t=center+ivec2(x,y);
+        if(any(lessThan(t,ivec2(0))) || any(greaterThanEqual(t,probeSize))) continue;
+        vec4 hit=texelFetch(probes,ivec3(t,start),0);
+        if(hit.w<=0.) continue;
+        vec3 n=texelFetch(probes,ivec3(t,start+1),0).xyz;
+        float cosine=saturate(dot(n,s.N));
+        vec3 delta=hit.xyz-s.P;
+        float err=abs(dot(n,delta))/max(.01,stepSize);
+        float w=exp(-.75*dot(vec2(t)-tile,vec2(t)-tile));
+        w*=mix(.02,1.,cosine*cosine)/(1.+sq(err*3.)+dot(delta,delta)/max(.001,stepSize*stepSize));
+        total+=w;
+        bounce+=w*texelFetch(probes,ivec3(t,start+2),0).xyz;
+        sky+=w*texelFetch(probes,ivec3(t,start+3),0).xyz;
+        for(int k=0;k<3;++k)
+            directional+=w*R[k]*texelFetch(probes,ivec3(t,start+4+k),0).xyz;
+    }
+    if(total>1.e-6) {
+        bounce/=total; sky/=total; directional/=total;
+    } else {
+        bounce=vec3(0.);
+        sky=skyRadiance(s.N);
+        directional=vec3(0.);
+    }
+
+    vec3 sharp=vec3(0),skySharp=vec3(0),area=vec3(0);
+    float sun=0.,specTotal=0.;
+    total=0.;
+    ivec2 q=p/sampleStride;
+    start=layer*4;
+    for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+        ivec2 t=q+ivec2(x,y);
+        if(any(lessThan(t,ivec2(0))) || any(greaterThanEqual(t*sampleStride,resolution))) continue;
+        vec4 hit=texelFetch(filtered,ivec3(t,start),0);
+        if(hit.w<=0.) continue;
+        vec4 glint=texelFetch(filtered,ivec3(t,start+1),0);
+        vec4 env=texelFetch(filtered,ivec3(t,start+2),0);
+        vec2 d=vec2(lightingPixel(t)-p)/float(sampleStride);
+        float dz=(hit.w-s.z)/max(.025,s.z*.006);
+        float nd=saturate(dot(hit.xyz,s.N));
+        float w=exp(-.73*dot(d,d))*(.02+.98*sq(nd))/(1.+dz*dz);
+        total+=w;
+        area+=w*texelFetch(filtered,ivec3(t,start+3),0).xyz;
+        sun+=w*env.w;
+        if(glint.w>=.62) continue;
+        float sw=w*exp(-10.*abs(s.rough-glint.w)-12.*(1.-nd));
+        sharp+=sw*glint.xyz;
+        skySharp+=sw*env.xyz;
+        specTotal+=sw;
+    }
+    float detail=(1.-smoothstep(.28,.62,s.rough))*step(1.e-5,specTotal);
+    vec3 ratio=clamp(1.+directional*2.4/max(bounce+sky,vec3(.01)),.1,2.6);
+    LightingSample a;
+    a.diffuse=bounce;
+    a.sky=sky;
+    a.gloss=mix(bounce*ratio,sharp/max(specTotal,1.e-5),detail);
+    a.skyGloss=mix(sky*ratio,skySharp/max(specTotal,1.e-5),detail);
+    a.panel=area/max(total,1.e-6);
+    a.sun=total>1.e-6 ? sun/total : 1.;
+    return a;
+}
+
+float floorTransmission(vec3 p) {
+    if(!floorShadow) return 1.;
+    vec2 uv=(studioSun*vec4(p,1.)).xy*.5+.5;
+    vec2 pixel=1.35/vec2(textureSize(studioTransmission,0).xy);
+    float sum=0.;
+    for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x)
+        sum+=textureLod(studioTransmission,vec3(uv+vec2(x,y)*pixel,float(studioLayer)),0.).r;
+    return sum/9.;
+}
+
+vec4 shade(ivec2 p,int layer) {
+    Surface s=readSurface(p,layer);
+    if(s.alpha<MIN_ALPHA) return vec4(0);
+    vec3 V=normalize(eye-s.P);
+    vec3 R=reflect(-V,s.N);
+    LightingSample light=gather(p,layer,s,R);
+    vec3 kd=diffuseWeight(s.base,s.metal);
+    vec3 f0=mix(vec3(.04),s.base,s.metal);
+    vec3 ks=specularWeight(f0,saturate(dot(V,s.N)),s.rough);
+    vec3 indirect=s.ao*kd*light.diffuse;
+    vec3 env=s.ao*(kd*light.sky+ks*light.skyGloss);
+    vec3 glossy=s.ao*ks*light.gloss;
+    vec3 direct=texelFetch(directBuffer,ivec3(p,layer),0).rgb/max(s.alpha,MIN_ALPHA);
+    float haze=0.;
+    if(studio && layer==0) {
+        direct=kd*max(toSun.y,0.)*sunEnergy*floorTransmission(s.P)/PI;
+    } else if(layer==0) {
+        haze=1.-exp(-.000017*dot(s.P-eye,s.P-eye));
+    }
+    direct=direct*light.sun+light.panel;
+    if(!studio && layer==0 && texelFetch(paramBuffer,ivec3(p,0),0).y<0.)
+        direct+=vec3(.77,.65,.48)*lampPower;
+    vec3 rgb=direct+env+indirect+glossy;
+    if(giView==1) rgb=direct+env;
+    if(giView==2) rgb=indirect;
+    if(giView==3) rgb=glossy;
+    if(giView==4) rgb=env;
+    if(giView==5) rgb=direct;
+    if(giView<=1) rgb=mix(rgb,environment*skyTone(0.)*vec3(.71,.81,.94),haze*min(1.,environment));
+    return vec4(rgb*s.alpha,s.alpha);
+}
+
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,resolution))) return;
+    vec4 fg=shade(p,1);
+    vec4 bg=fg.a>.9999 ? vec4(0.) : shade(p,0);
+    imageStore(composite,p,fg+(1.-fg.a)*bg);
+}

@@ -1,0 +1,89 @@
+#version 430 core
+#include "gi_common.glsl"
+#include "gi_trace.glsl"
+#include "gi_fixtures.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(rgba16f,binding=0) writeonly uniform image2DArray samplesOut;
+
+vec3 reflectionDirection(Surface s,vec3 V,inout uint seed) {
+    // Heitz GGX visible normal sampling, with the view stretched by alpha.
+    mat3 frame=basis(s.N);
+    float a=max(.006,s.rough*s.rough);
+    vec3 v=transpose(frame)*V;
+    vec3 vh=normalize(vec3(a*v.xy,max(v.z,.001)));
+    float len=dot(vh.xy,vh.xy);
+    vec3 t=len>.00001 ? vec3(-vh.y,vh.x,0)/sqrt(len) : vec3(1,0,0);
+    vec3 b=cross(vh,t);
+    float r=sqrt(random(seed));
+    float phi=2.*PI*random(seed);
+    float x=r*cos(phi),y=r*sin(phi);
+    y=mix(sqrt(max(0.,1.-x*x)),y,.5+.5*vh.z);
+    vec3 h=x*t+y*b+sqrt(max(0.,1.-x*x-y*y))*vh;
+    vec3 n=frame*normalize(vec3(a*h.xy,max(.0001,h.z)));
+    vec3 d=reflect(-V,n);
+    return dot(d,s.N)>.001 ? d : reflect(-V,s.N);
+}
+
+// Below an entire cloud the rasterized transmission already handles the sun.
+// On and between splats, and on elevated meshes, test only the ray segment
+// in front of the receiver. Never use the whole-object mask a second time.
+float gaussianSun(Surface s,int layer,vec3 o,uint seed) {
+    if(!shadows || !gaussianShadow || dot(toSun,s.N)<=0. || dot(sunEnergy,sunEnergy)==0.) return 1.;
+    Ray r=ray(o,toSun);
+    Hit h=Hit(500.,-1,0u,vec2(0));
+    for(int i=0;i<cloudCount;++i) {
+        if(layer==0 && i<16 && s.P.y<=receiverY[i]+.0001) continue;
+        if(visit(r,i,h,seed,true)) return 0.;
+    }
+    return 1.;
+}
+
+void main() {
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(q*sampleStride,resolution))) return;
+    int layer=int(gl_GlobalInvocationID.z);
+    int start=layer*4;
+    uint seed=hash32(uint(q.x+q.y*resolution.x+layer*resolution.x*resolution.y)^hash32(uint(phase)+519u));
+    ivec2 p=lightingPixel(q);
+    Surface s=readSurface(p,layer);
+    if(layer==1 && s.alpha<.45) {
+        for(int k=0;k<sampleStride*sampleStride;++k) {
+            Surface v=readSurface(q*sampleStride+ivec2(k%sampleStride,k/sampleStride),layer);
+            if(v.alpha>s.alpha) s=v;
+        }
+    }
+    // The final composite does not read a covered background. Retain a
+    // one-sample guard near silhouettes for the bilateral reconstruction.
+    if(layer==0 && texelFetch(normalBuffer,ivec3(p,1),0).a>=.9999) {
+        ivec2 a=max(p-sampleStride,ivec2(0)),b=min(p+sampleStride,resolution-1);
+        if(texelFetch(normalBuffer,ivec3(a,1),0).a>=.9999 &&
+           texelFetch(normalBuffer,ivec3(b,1),0).a>=.9999 &&
+           texelFetch(normalBuffer,ivec3(a.x,b.y,1),0).a>=.9999 &&
+           texelFetch(normalBuffer,ivec3(b.x,a.y,1),0).a>=.9999) s.alpha=0.;
+    }
+    if(s.alpha<MIN_ALPHA) {
+        imageStore(samplesOut,ivec3(q,start),vec4(0));
+        return;
+    }
+    vec3 o=s.P+rayBias(s,layer)*s.N;
+    vec3 V=normalize(eye-s.P);
+    float sun=gaussianSun(s,layer,o,seed);
+    vec3 area=fixtureLighting(s,o,V,seed)+panelLighting(s,o,V,seed);
+    vec3 refl=vec3(0.);
+    float fromScene=0.;
+    if(s.rough<.62 && dot(s.N,V)>0.) {
+        vec3 d=reflectionDirection(s,V,seed);
+        Hit h=compoundRay(o,d,hash32(seed+19u),rayBias(s,layer));
+        if(h.object==-1) refl=skyRadiance(d);
+        else {
+            Scatter hit=scatterAt(h,o,d);
+            refl=outgoing(hit,seed);
+            fromScene=1.;
+        }
+    }
+    imageStore(samplesOut,ivec3(q,start),vec4(s.N,s.z));
+    imageStore(samplesOut,ivec3(q,start+1),vec4(refl*fromScene,s.rough));
+    imageStore(samplesOut,ivec3(q,start+2),vec4(refl*(1.-fromScene),sun));
+    imageStore(samplesOut,ivec3(q,start+3),vec4(area,1.));
+}
